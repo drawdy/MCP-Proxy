@@ -162,3 +162,59 @@ func TestInitialDiscoveryRetriesAndRetainsNotifications(t *testing.T) {
 		})
 	}
 }
+
+func TestBackendNamesAndSnapshotFor(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	s := mcp.NewServer(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	s.AddTool(&mcp.Tool{Name: "ping", InputSchema: json.RawMessage(`{"type":"object"}`)}, func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{}, nil
+	})
+	st, ct := mcp.NewInMemoryTransports()
+	ss, err := s.Connect(ctx, st, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ss.Close()
+	c := mcp.NewClient(&mcp.Implementation{Name: "test", Version: "1"}, nil)
+	cs, err := c.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	m := NewManager(config.Config{MCPServers: map[string]config.ServerConfig{
+		"zeta":  {},
+		"alpha": {},
+		"mid":   {},
+	}}, nil)
+
+	names := m.BackendNames()
+	if len(names) != 3 || names[0] != "alpha" || names[1] != "mid" || names[2] != "zeta" {
+		t.Fatalf("BackendNames() = %v, want [alpha mid zeta]", names)
+	}
+
+	if snap := m.SnapshotFor("missing"); snap != nil {
+		t.Fatalf("SnapshotFor(missing) = %#v, want nil", snap)
+	}
+	if snap := m.SnapshotFor("alpha"); snap != nil {
+		t.Fatalf("SnapshotFor(disconnected alpha) = %#v, want nil", snap)
+	}
+
+	b := m.backends["alpha"]
+	b.mu.Lock()
+	b.session = cs
+	b.mu.Unlock()
+	if !b.refreshCapabilities(ctx, cs) {
+		t.Fatal("refreshCapabilities failed")
+	}
+
+	snap := m.SnapshotFor("alpha")
+	if len(snap) != 1 || snap[0].Name != "alpha" || len(snap[0].Tools) != 1 || snap[0].Tools[0].Name != "ping" {
+		t.Fatalf("SnapshotFor(connected alpha) = %#v", snap)
+	}
+	if other := m.SnapshotFor("zeta"); other != nil {
+		t.Fatalf("SnapshotFor(disconnected zeta) = %#v, want nil", other)
+	}
+}

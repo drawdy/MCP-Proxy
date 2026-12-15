@@ -155,30 +155,55 @@ func (m *Manager) notifyChange() {
 	}
 }
 
-func (m *Manager) Snapshot() []Snapshot {
+// BackendNames returns the configured backend names in sorted order.
+func (m *Manager) BackendNames() []string {
 	names := make([]string, 0, len(m.backends))
 	for name := range m.backends {
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	return names
+}
 
+func (m *Manager) Snapshot() []Snapshot {
+	names := m.BackendNames()
 	result := make([]Snapshot, 0, len(names))
 	for _, name := range names {
-		backend := m.backends[name]
-		backend.mu.RLock()
-		if backend.session != nil {
-			result = append(result, Snapshot{
-				Name:              name,
-				Backend:           backend,
-				Tools:             append([]*mcp.Tool(nil), backend.tools...),
-				Prompts:           append([]*mcp.Prompt(nil), backend.prompts...),
-				Resources:         append([]*mcp.Resource(nil), backend.resources...),
-				ResourceTemplates: append([]*mcp.ResourceTemplate(nil), backend.templates...),
-			})
+		if snap, ok := m.backends[name].snapshot(); ok {
+			result = append(result, snap)
 		}
-		backend.mu.RUnlock()
 	}
 	return result
+}
+
+// SnapshotFor returns a snapshot slice for a single connected backend, or nil if
+// the backend does not exist or is currently disconnected.
+func (m *Manager) SnapshotFor(name string) []Snapshot {
+	backend := m.backends[name]
+	if backend == nil {
+		return nil
+	}
+	snap, ok := backend.snapshot()
+	if !ok {
+		return nil
+	}
+	return []Snapshot{snap}
+}
+
+func (b *Backend) snapshot() (Snapshot, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.session == nil {
+		return Snapshot{}, false
+	}
+	return Snapshot{
+		Name:              b.name,
+		Backend:           b,
+		Tools:             append([]*mcp.Tool(nil), b.tools...),
+		Prompts:           append([]*mcp.Prompt(nil), b.prompts...),
+		Resources:         append([]*mcp.Resource(nil), b.resources...),
+		ResourceTemplates: append([]*mcp.ResourceTemplate(nil), b.templates...),
+	}, true
 }
 
 func (b *Backend) isConnected() bool {

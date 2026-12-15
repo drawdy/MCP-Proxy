@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/drawdy/MCP-Proxy/internal/backend"
 	"github.com/drawdy/MCP-Proxy/internal/version"
@@ -21,6 +23,10 @@ import (
 
 type Options struct {
 	SSEPath         string
+	MCPPath         string
+	AuthToken       string
+	AuthScope       string
+	SessionTimeout  time.Duration
 	HealthEndpoints []string
 	CORSOrigins     []string
 }
@@ -28,8 +34,9 @@ type Options struct {
 var validToolName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,128}$`)
 
 type sessionRegistry struct {
-	server *mcp.Server
-	mu     sync.Mutex
+	server    *mcp.Server
+	namespace bool
+	mu        sync.Mutex
 
 	tools     map[string]string
 	prompts   map[string]string
@@ -71,16 +78,50 @@ func NewHandler(manager *backend.Manager, options Options) (http.Handler, error)
 	if !strings.HasPrefix(options.SSEPath, "/") {
 		return nil, fmt.Errorf("SSE path must start with /")
 	}
+	if options.MCPPath == "" {
+		options.MCPPath = "/mcp"
+	}
+	if !strings.HasPrefix(options.MCPPath, "/") {
+		return nil, fmt.Errorf("MCP path must start with /")
+	}
+	if len(options.MCPPath) > 1 {
+		options.MCPPath = strings.TrimRight(options.MCPPath, "/")
+	}
+	if options.MCPPath == "" || options.MCPPath == "/" {
+		return nil, fmt.Errorf("MCP path must not be /")
+	}
+	if options.MCPPath == options.SSEPath {
+		return nil, fmt.Errorf("MCP path must differ from SSE path %q", options.SSEPath)
+	}
+	if options.SessionTimeout < 0 {
+		return nil, fmt.Errorf("session timeout must be non-negative")
+	}
+
+	options.AuthToken = strings.TrimSpace(options.AuthToken)
+	authScope := strings.ToLower(strings.TrimSpace(options.AuthScope))
+	if authScope == "" {
+		authScope = "all"
+	}
+	switch authScope {
+	case "all", "mcp", "sse":
+	default:
+		return nil, fmt.Errorf("invalid auth scope %q (supported: all, mcp, sse)", options.AuthScope)
+	}
+
 	if len(options.HealthEndpoints) == 0 {
 		options.HealthEndpoints = []string{"/healthz", "/readyz"}
 	}
 
+	mcpPrefix := options.MCPPath + "/"
 	mux := http.NewServeMux()
 	seenHealthEndpoints := make(map[string]struct{}, len(options.HealthEndpoints))
 	for _, endpoint := range options.HealthEndpoints {
 		path := endpoint
 		if !strings.HasPrefix(path, "/") {
 			return nil, fmt.Errorf("health endpoint %q must start with /", path)
+		}
+		if path == options.MCPPath || strings.HasPrefix(path, mcpPrefix) {
+			return nil, fmt.Errorf("health endpoint %q conflicts with MCP path %q", path, options.MCPPath)
 		}
 		if _, exists := seenHealthEndpoints[path]; exists {
 			continue
@@ -104,22 +145,83 @@ func NewHandler(manager *backend.Manager, options Options) (http.Handler, error)
 		})
 	}
 
+	authMCP := options.AuthToken != "" && (authScope == "all" || authScope == "mcp")
+	authSSE := options.AuthToken != "" && (authScope == "all" || authScope == "sse")
+	wrapMCP := func(h http.Handler) http.Handler {
+		if authMCP {
+			return bearerAuthMiddleware(h, options.AuthToken)
+		}
+		return h
+	}
+	wrapSSE := func(h http.Handler) http.Handler {
+		if authSSE {
+			return bearerAuthMiddleware(h, options.AuthToken)
+		}
+		return h
+	}
+
+	streamableOpts := &mcp.StreamableHTTPOptions{
+		MaxRequestBodyBytes: 4 << 20,
+		SessionTimeout:      options.SessionTimeout,
+	}
+	aggregatedMCP := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return newSessionServer(manager)
+	}, streamableOpts)
+	mux.Handle(options.MCPPath, wrapMCP(aggregatedMCP))
+
+	backendMCPHandlers := make(map[string]http.Handler)
+	for _, name := range manager.BackendNames() {
+		backendName := name
+		backendMCPHandlers[backendName] = mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+			return newBackendSessionServer(manager, backendName)
+		}, streamableOpts)
+	}
+	mux.Handle(mcpPrefix, wrapMCP(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backendName := strings.TrimPrefix(r.URL.Path, mcpPrefix)
+		h, ok := backendMCPHandlers[backendName]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})))
+
 	sseHandler := mcp.NewSSEHandler(func(*http.Request) *mcp.Server {
 		return newSessionServer(manager)
 	}, &mcp.SSEOptions{MaxRequestBodyBytes: 4 << 20})
+	protectedSSE := wrapSSE(sseHandler)
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != options.SSEPath && r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
 		}
-		sseHandler.ServeHTTP(w, r)
+		protectedSSE.ServeHTTP(w, r)
 	}))
 
 	return corsMiddleware(mux, options.CORSOrigins), nil
 }
 
 func newSessionServer(manager *backend.Manager) *mcp.Server {
+	return newFilteredSessionServer(manager, "")
+}
+
+func newBackendSessionServer(manager *backend.Manager, backendName string) *mcp.Server {
+	return newFilteredSessionServer(manager, backendName)
+}
+
+func newFilteredSessionServer(manager *backend.Manager, backendFilter string) *mcp.Server {
+	namespace := backendFilter == ""
+	snapshotFn := manager.Snapshot
+	implName := "mcp-proxy"
+	if !namespace {
+		snapshotFn = func() []backend.Snapshot {
+			return manager.SnapshotFor(backendFilter)
+		}
+		implName = "mcp-proxy/" + backendFilter
+	}
+
 	registry := &sessionRegistry{
+		namespace: namespace,
 		tools:     make(map[string]string),
 		prompts:   make(map[string]string),
 		resources: make(map[string]string),
@@ -127,7 +229,7 @@ func newSessionServer(manager *backend.Manager) *mcp.Server {
 	}
 	var initialized sync.Once
 	server := mcp.NewServer(
-		&mcp.Implementation{Name: "mcp-proxy", Version: version.Version},
+		&mcp.Implementation{Name: implName, Version: version.Version},
 		&mcp.ServerOptions{
 			Capabilities: &mcp.ServerCapabilities{
 				Tools:     &mcp.ToolCapabilities{ListChanged: true},
@@ -140,14 +242,14 @@ func newSessionServer(manager *backend.Manager) *mcp.Server {
 				}
 				initialized.Do(func() {
 					changes, unsubscribe := manager.SubscribeChanges()
-					registry.sync(manager.Snapshot())
-					go watchSession(request.Session, changes, unsubscribe, registry, manager)
+					registry.sync(snapshotFn())
+					go watchSession(request.Session, changes, unsubscribe, registry, snapshotFn)
 				})
 			},
 		},
 	)
 	registry.server = server
-	registry.sync(manager.Snapshot())
+	registry.sync(snapshotFn())
 	return server
 }
 
@@ -156,7 +258,7 @@ func watchSession(
 	changes <-chan struct{},
 	unsubscribe func(),
 	registry *sessionRegistry,
-	manager *backend.Manager,
+	snapshotFn func() []backend.Snapshot,
 ) {
 	defer unsubscribe()
 	done := make(chan struct{})
@@ -169,7 +271,7 @@ func watchSession(
 		case <-done:
 			return
 		case <-changes:
-			registry.sync(manager.Snapshot())
+			registry.sync(snapshotFn())
 		}
 	}
 }
@@ -193,7 +295,12 @@ func (r *sessionRegistry) sync(snapshots []backend.Snapshot) {
 			if backendTool == nil {
 				continue
 			}
-			name := qualifiedName(snapshot.Name, backendTool.Name, usedTools)
+			var name string
+			if r.namespace {
+				name = qualifiedName(snapshot.Name, backendTool.Name, usedTools)
+			} else {
+				name = singleBackendName(backendTool.Name, usedTools)
+			}
 			if name == "" {
 				continue
 			}
@@ -209,7 +316,12 @@ func (r *sessionRegistry) sync(snapshots []backend.Snapshot) {
 			if backendPrompt == nil {
 				continue
 			}
-			name := qualifiedName(snapshot.Name, backendPrompt.Name, usedPrompts)
+			var name string
+			if r.namespace {
+				name = qualifiedName(snapshot.Name, backendPrompt.Name, usedPrompts)
+			} else {
+				name = singleBackendName(backendPrompt.Name, usedPrompts)
+			}
 			if name == "" {
 				continue
 			}
@@ -222,13 +334,23 @@ func (r *sessionRegistry) sync(snapshots []backend.Snapshot) {
 			if backendResource == nil {
 				continue
 			}
-			uri := resourceURI(snapshot.Name, backendResource.URI)
-			if uri == "" {
-				slog.Error("invalid backend resource URI", "backend", snapshot.Name, "uri", backendResource.URI)
-				continue
-			}
 			resource := *backendResource
-			resource.Name = snapshot.Name + "." + backendResource.Name
+			var uri string
+			if r.namespace {
+				uri = resourceURI(snapshot.Name, backendResource.URI)
+				if uri == "" {
+					slog.Error("invalid backend resource URI", "backend", snapshot.Name, "uri", backendResource.URI)
+					continue
+				}
+				resource.Name = snapshot.Name + "." + backendResource.Name
+			} else {
+				parsed, parseErr := url.Parse(backendResource.URI)
+				if parseErr != nil || parsed.Scheme == "" {
+					slog.Error("invalid backend resource URI", "backend", snapshot.Name, "uri", backendResource.URI)
+					continue
+				}
+				uri = backendResource.URI
+			}
 			resource.URI = uri
 			desiredResources[uri] = desiredResource{
 				resource:    &resource,
@@ -241,13 +363,22 @@ func (r *sessionRegistry) sync(snapshots []backend.Snapshot) {
 			if backendTemplate == nil {
 				continue
 			}
-			uriTemplate := resourceURI(snapshot.Name, backendTemplate.URITemplate)
-			if uriTemplate == "" {
-				slog.Error("invalid backend resource template", "backend", snapshot.Name, "uri", backendTemplate.URITemplate)
-				continue
-			}
 			template := *backendTemplate
-			template.Name = snapshot.Name + "." + backendTemplate.Name
+			var uriTemplate string
+			if r.namespace {
+				uriTemplate = resourceURI(snapshot.Name, backendTemplate.URITemplate)
+				if uriTemplate == "" {
+					slog.Error("invalid backend resource template", "backend", snapshot.Name, "uri", backendTemplate.URITemplate)
+					continue
+				}
+				template.Name = snapshot.Name + "." + backendTemplate.Name
+			} else {
+				if !strings.Contains(backendTemplate.URITemplate, ":") {
+					slog.Error("invalid backend resource template", "backend", snapshot.Name, "uri", backendTemplate.URITemplate)
+					continue
+				}
+				uriTemplate = backendTemplate.URITemplate
+			}
 			template.URITemplate = uriTemplate
 			desiredTemplates[uriTemplate] = desiredTemplate{
 				template:    &template,
@@ -307,6 +438,9 @@ func (r *sessionRegistry) sync(snapshots []backend.Snapshot) {
 			continue
 		}
 		if err := addResource(r.server, item.resource, func(ctx context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			if !r.namespace {
+				return item.backend.ReadResource(ctx, request.Params.URI)
+			}
 			originalURI := restoreResourceURI(item.backendName, request.Params.URI)
 			return readResource(ctx, item.backend, item.backendName, originalURI)
 		}); err != nil {
@@ -323,6 +457,9 @@ func (r *sessionRegistry) sync(snapshots []backend.Snapshot) {
 			continue
 		}
 		if err := addResourceTemplate(r.server, item.template, func(ctx context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+			if !r.namespace {
+				return item.backend.ReadResource(ctx, request.Params.URI)
+			}
 			originalURI := restoreResourceURI(item.backendName, request.Params.URI)
 			return readResource(ctx, item.backend, item.backendName, originalURI)
 		}); err != nil {
@@ -430,19 +567,37 @@ func qualifiedName(backendName, originalName string, used map[string]string) str
 	raw := backendName + "." + originalName
 	candidate := raw
 	if !validToolName.MatchString(raw) || strings.Contains(raw, "--") {
-		clean := strings.Map(func(r rune) rune {
-			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.' {
-				return r
-			}
-			return '_'
-		}, raw)
-		sum := sha256.Sum256([]byte(identity))
-		suffix := "--" + hex.EncodeToString(sum[:])
-		if len(clean) > 128-len(suffix) {
-			clean = clean[:128-len(suffix)]
-		}
-		candidate = clean + suffix
+		candidate = rewriteCapabilityName(identity, raw)
 	}
+	return recordUniqueName(candidate, identity, used)
+}
+
+// singleBackendName preserves valid names for single-backend routes and only
+// rewrites names that violate validToolName or collide within the backend.
+func singleBackendName(originalName string, used map[string]string) string {
+	candidate := originalName
+	if !validToolName.MatchString(originalName) {
+		candidate = rewriteCapabilityName(originalName, originalName)
+	}
+	return recordUniqueName(candidate, originalName, used)
+}
+
+func rewriteCapabilityName(identity, raw string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.' {
+			return r
+		}
+		return '_'
+	}, raw)
+	sum := sha256.Sum256([]byte(identity))
+	suffix := "--" + hex.EncodeToString(sum[:])
+	if len(clean) > 128-len(suffix) {
+		clean = clean[:128-len(suffix)]
+	}
+	return clean + suffix
+}
+
+func recordUniqueName(candidate, identity string, used map[string]string) string {
 	if previous, exists := used[candidate]; exists {
 		slog.Error("duplicate capability name", "name", candidate, "identity", identity, "previous", previous)
 		return ""
@@ -499,6 +654,23 @@ func sortedKeys[T any](values map[string]T) []string {
 	return keys
 }
 
+func bearerAuthMiddleware(next http.Handler, token string) http.Handler {
+	if token == "" {
+		return next
+	}
+	expected := []byte(token)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		scheme, credentials, ok := strings.Cut(r.Header.Get("Authorization"), " ")
+		provided := strings.TrimSpace(credentials)
+		if !ok || !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare([]byte(provided), expected) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func corsMiddleware(next http.Handler, allowedOrigins []string) http.Handler {
 	if len(allowedOrigins) == 0 {
 		allowedOrigins = []string{"*"}
@@ -522,9 +694,9 @@ func corsMiddleware(next http.Handler, allowedOrigins []string) http.Handler {
 				w.Header().Add("Vary", "Origin")
 			}
 		}
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, Last-Event-ID, Mcp-Session-Id")
-		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, Last-Event-ID")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, Last-Event-ID, Mcp-Session-Id, MCP-Protocol-Version")
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID")
 		w.Header().Set("Access-Control-Max-Age", "600")
 
 		if r.Method == http.MethodOptions {
